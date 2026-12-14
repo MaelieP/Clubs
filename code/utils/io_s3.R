@@ -31,7 +31,7 @@ s3_read_csv <- function(object, ...) {
 
 # Sends a local file (zip, gpkg, xlsx...) to the bucket.
 s3_upload <- function(local_file, object) {
-  ok <- aws.s3::put_object(local_file, object = object, bucket = BUCKET,
+  ok <- aws.s3::put_object(file = local_file, object = object, bucket = BUCKET,
                            region = "", multipart = TRUE)
   if (!isTRUE(ok)) stop("Upload to S3 failed: ", object)
   invisible(object)

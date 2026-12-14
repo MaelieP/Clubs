@@ -178,7 +178,7 @@ if (need_s3(R_CPI)) {
   if (is.null(cpi) || !nrow(cpi))
     stop_manual("CPI by autonomous community, monthly (INE)",
                 "Nothing to download by hand: the INE API failed. If the error mentions a connection, time-out or 403, try again from another network.",
-                s3_url(R_CPI), paste0("Error: ", cpi_err, ". If it persists, ask Alex for his copy (ipc_ccaa_mensual_INE.csv)."))
+                s3_url(R_CPI), paste0("Error: ", cpi_err, "."))
   f <- file.path(TMP, basename(R_CPI))
   write_csv(cpi, f)
   s3_upload(f, R_CPI)
@@ -200,6 +200,7 @@ if (need_s3(I_CPI_M) || need_s3(I_CPI_Q)) {
   s3_write_parquet(cpi_q, I_CPI_Q)
   message("CPI: ", n_distinct(cpi$ccaa_code), " regions, ", min(cpi$year), "-", max(cpi$year))
 }
+
 
 
 # ==============================================================================
@@ -229,19 +230,178 @@ make_districts <- function(secc, y) {
     select(dist_key, mun_key, year, any_of(c("NMUN", "CCA", "NCA")))
 }
 
+# The whole of Spain in one request is too heavy for the INE server (HTTP 502),
+# so the layer is downloaded province by province (52 small requests).
+wfs_url <- function(y, extra = "", format = "application/json") {
+  paste0("https://www.ine.es/geoserver/WMS_INE_SECCIONES_G01/ows?service=WFS&version=2.0.0",
+         "&request=GetFeature&typeNames=WMS_INE_SECCIONES_G01:Secciones_", y,
+         "&outputFormat=", utils::URLencode(format, reserved = TRUE), extra)
+}
+WFS_GML <- "application/gml+xml; version=3.2"
+
+# Reads one WFS request, retrying a few times (the server sometimes fails once).
+wfs_read <- function(url, tries = 3) {
+  for (i in seq_len(tries)) {
+    x <- tryCatch(st_read(url, quiet = TRUE), error = function(e) e)
+    if (!inherits(x, "error")) return(x)
+    if (i < tries) Sys.sleep(5 * i)
+  }
+  stop(conditionMessage(x))
+}
+
+# Downloads the features matching one filter, with fallbacks when the server
+# fails (HTTP 502), which happens for some provinces even when they are small:
+#   1. the whole province as JSON;
+#   2. the whole province as GML (another output format);
+#   3. pages of 50 features (JSON, then GML), to isolate the feature that breaks
+#      the server. Pages that still fail are reported by their position.
+fetch_filtered <- function(y, flt, label) {
+  get <- function(extra, format) tryCatch(wfs_read(wfs_url(y, extra, format), tries = 2), error = function(e) NULL)
+  ex <- paste0("&CQL_FILTER=", flt)
+  x <- get(ex, "application/json"); if (!is.null(x) && nrow(x)) return(x)
+  message("  ", label, ": JSON failed, trying GML")
+  x <- get(ex, WFS_GML); if (!is.null(x) && nrow(x)) return(x)
+  message("  ", label, ": GML failed, trying pages of 50 features")
+  parts <- list(); bad <- integer(0); start <- 0; n <- 50
+  repeat {
+    pg <- paste0(ex, "&count=", n, "&startIndex=", start)
+    x  <- get(pg, "application/json"); if (is.null(x)) x <- get(pg, WFS_GML)
+    if (is.null(x)) {
+      bad <- c(bad, start)
+      if (length(bad) >= 5 && all(diff(tail(bad, 5)) == n)) break   # 5 failed pages in a row: probably past the end
+    } else {
+      if (nrow(x)) parts[[length(parts) + 1]] <- x
+      if (nrow(x) < n) break
+    }
+    start <- start + n
+  }
+  if (length(bad)) warning(label, ": pages starting at features ", paste(bad, collapse = ", "),
+                           " could not be downloaded (", n, " features each)")
+  if (!length(parts)) return(NULL)
+  do.call(rbind, parts)
+}
+
+# JSON and GML downloads can differ in column names (case), geometry column
+# name, coordinate system and polygon type. Puts every piece in the same shape
+# as the first feature downloaded (probe), so they can be stacked.
+standardise_layer <- function(x, probe) {
+  attrs <- setdiff(names(probe), attr(probe, "sf_column"))
+  d <- sf::st_drop_geometry(x)
+  hit <- match(toupper(names(d)), toupper(attrs))
+  names(d)[!is.na(hit)] <- attrs[hit[!is.na(hit)]]
+  for (a in setdiff(attrs, names(d))) d[[a]] <- NA
+  d <- d[, attrs, drop = FALSE]
+  for (a in attrs) if (is.numeric(probe[[a]])) d[[a]] <- as.numeric(d[[a]]) else d[[a]] <- as.character(d[[a]])
+  g <- sf::st_cast(sf::st_transform(sf::st_geometry(x), sf::st_crs(probe)), "MULTIPOLYGON")
+  sf::st_sf(d, geometry = g)
+}
+
+# Downloads the full sections + districts layer of one year, province by province
+# (filter on the province code). Provinces already downloaded in this R session
+# are kept in a local cache and not downloaded again. If the layer has no
+# province column, falls back to paging (5,000 features per request).
+get_sections_layer <- function(y) {
+  cache <- file.path(TMP, "wfs_cache"); dir.create(cache, showWarnings = FALSE)
+  probe <- wfs_read(wfs_url(y, "&count=1"))
+  nm    <- names(probe)
+  cpro  <- nm[toupper(nm) == "CPRO"][1]
+  if (!is.na(cpro)) {
+    is_num <- is.numeric(probe[[cpro]])
+    parts  <- list(); failed <- character(0)
+    for (p in sprintf("%02d", 1:52)) {
+      fc <- file.path(cache, paste0(y, "_", p, ".rds"))
+      if (file.exists(fc)) { parts[[p]] <- readRDS(fc); next }
+      val <- if (is_num) as.integer(p) else paste0("'", p, "'")
+      flt <- utils::URLencode(paste0(cpro, "=", val), reserved = TRUE)
+      x <- fetch_filtered(y, flt, paste(y, "province", p))
+      if (is.null(x) || !nrow(x)) { failed <- c(failed, p); next }
+      x <- standardise_layer(x, probe)
+      saveRDS(x, fc)
+      parts[[p]] <- x
+      message("  ", y, " province ", p, ": ", nrow(x), " features")
+    }
+    if (length(failed)) stop("no features downloaded for provinces ", paste(failed, collapse = ", "),
+                             " (the others are cached: running again only retries these)")
+  } else {
+    message("  no province column: downloading by pages of 5,000 features")
+    parts <- list(); start <- 0; n <- 5000
+    repeat {
+      x <- wfs_read(wfs_url(y, paste0("&count=", n, "&startIndex=", start)))
+      if (nrow(x)) parts[[length(parts) + 1]] <- x
+      message("  ", y, " features ", start + 1, "-", start + nrow(x))
+      if (nrow(x) < n) break
+      start <- start + n
+    }
+  }
+  do.call(rbind, parts)
+}
+
+# From 2015 on, the INE map service fails (HTTP 502), so the boundaries come
+# from ineAtlas.data (Pablo García Guzmán). His script
+# data-raw/3. process_geometries_tracts.r (repository pablogguz/ineAtlas) reads
+# INE's own census section files (seccionado_<year>.zip), keeps CUSEC, NMUN and
+# NPRO, and only repairs invalid geometries (st_make_valid): no simplification,
+# no reprojection (ETRS89 / UTM 30N, EPSG:25830). Years available: 2015-2025.
+# These files hold census SECTIONS only: districts are rebuilt by merging the
+# sections that share the first 7 digits of their code.
+# The sections are also kept (raw/sections/), for the ADRH crosswalk.
+INEATLAS_GEOM_URL <- "https://raw.githubusercontent.com/pablogguz/ineAtlas.data/main/data/geometries/census_tracts_%d.gpkg.zip"
+r_sections <- function(y) file.path(S3_RAW, "sections", paste0("census_tracts_", y, ".gpkg"))
+
+# Downloads the ineAtlas section file of one year; returns its local path.
+get_ineatlas_sections <- function(y) {
+  zf <- file.path(TMP, sprintf("census_tracts_%d.gpkg.zip", y))
+  download.file(sprintf(INEATLAS_GEOM_URL, y), zf, mode = "wb", quiet = TRUE)
+  td <- file.path(TMP, paste0("tracts_", y)); unlink(td, recursive = TRUE)
+  utils::unzip(zf, exdir = td)
+  f <- list.files(td, "\\.gpkg$", full.names = TRUE, recursive = TRUE)[1]
+  if (is.na(f)) stop("no .gpkg in the ineAtlas zip for ", y)
+  f
+}
+
+# Merges sections into districts (dist_key = first 7 digits of the section code).
+sections_to_districts <- function(sec, y) {
+  sec$dist_key <- substr(pad_code(sec$tract_code, 10), 1, 7)
+  if (any(is.na(sec$dist_key))) warning(sum(is.na(sec$dist_key)), " sections with an invalid code dropped")
+  sec <- sec[!is.na(sec$dist_key), ]
+  out <- sec %>% group_by(dist_key) %>%
+    summarise(NMUN = first(municipality), NPRO = first(province), n_sections = n(),
+              do_union = TRUE, .groups = "drop") %>%
+    mutate(mun_key = substr(dist_key, 1, 5), year = y) %>%
+    relocate(dist_key, mun_key, year)
+  st_cast(out, "MULTIPOLYGON")
+}
+
 step("3. Census district boundaries (INE)")
 for (y in BOUNDARY_YEARS) {
-  if (need_s3(r_district(y))) {
+  if (y >= 2015 && need_s3(r_district(y))) {
+    message("Downloading section map ", y, " from ineAtlas.data and building districts")
+    f   <- tryCatch(get_ineatlas_sections(y), error = function(e) { message("Error: ", conditionMessage(e)); NULL })
+    if (is.null(f))
+      stop_manual(paste0("Census section boundaries ", y, " (INE, via ineAtlas.data)"),
+                  sprintf(INEATLAS_GEOM_URL, y), s3_url(r_sections(y)),
+                  "Download the zip in the browser, unzip it and upload the .gpkg with the name above.")
+    sec <- st_read(f, quiet = TRUE)
+    message("  ", nrow(sec), " sections, CRS: ", st_crs(sec)$input)
+    s3_upload(f, r_sections(y))
+    log_source(paste0("sections_", y), r_sections(y), sprintf(INEATLAS_GEOM_URL, y), nrow(sec))
+    distr <- sections_to_districts(sec, y)
+    fd <- file.path(TMP, basename(r_district(y)))
+    if (file.exists(fd)) file.remove(fd)
+    st_write(distr, fd, quiet = TRUE)
+    s3_upload(fd, r_district(y))
+    log_source(paste0("districts_", y), r_district(y),
+               paste0("built from ", r_sections(y), " (sections merged by first 7 digits of CUSEC)"), nrow(distr))
+  }
+  if (y < 2015 && need_s3(r_district(y))) {
     message("Downloading district map ", y)
-    wfs <- paste0("https://www.ine.es/geoserver/WMS_INE_SECCIONES_G01/ows?service=WFS&version=2.0.0",
-                  "&request=GetFeature&typeNames=WMS_INE_SECCIONES_G01:Secciones_", y,
-                  "&outputFormat=application/json")
+    wfs <- wfs_url(y)
     wfs_err <- NA_character_
-    distr <- tryCatch(make_districts(st_read(wfs, quiet = TRUE), y),
+    distr <- tryCatch(make_districts(get_sections_layer(y), y),
                       error = function(e) { wfs_err <<- conditionMessage(e); NULL })
     if (is.null(distr))
       stop_manual(paste0("Census district boundaries ", y, " (INE)"),
-                  "Nothing to download by hand: INE publishes district polygons only through its map service. If the error mentions a connection, time-out or 403, try again from another network.",
+                  "The INE map service failed. Try again later. If it keeps failing, download the census section boundaries for this year from the INE website (cartography section) and tell Claude: the script will be adapted to build districts from that file.",
                   s3_url(r_district(y)),
                   paste0("Error: ", wfs_err, ". To skip this year, remove it from districts: years in config.yml."))
     f <- file.path(TMP, basename(r_district(y)))
@@ -265,6 +425,7 @@ for (y in BOUNDARY_YEARS) {
     message("Districts ", y, ": ", nrow(d), " districts in ", n_distinct(d$mun_key), " municipalities")
   }
 }
+
 
 
 # ==============================================================================
@@ -384,7 +545,7 @@ if (need_s3(R_SIU)) {
   if (is.null(siu) || !nrow(siu))
     stop_manual("SIU land classification by municipality (MIVAU)",
                 "Nothing to download by hand in the same format: the ministry's map service failed. Try again from another network.",
-                s3_url(R_SIU), paste0("Error: ", siu_err, ". If the service has moved, ask Alex."))
+                s3_url(R_SIU), paste0("Error: ", siu_err, "."))
   f <- file.path(TMP, basename(R_SIU))
   write_csv(siu, f)
   s3_upload(f, R_SIU)
