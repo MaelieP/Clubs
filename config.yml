@@ -1,0 +1,23 @@
+# Central parameters for the CLUBES project
+# Log any change in notes/journal.md
+
+period:
+  start: null        # e.g. 2010
+  end: null          # e.g. 2024
+  frequency: null    # "annual", "quarterly"...
+
+series:
+  variable: null     # "price_m2", "index_base100"... (level vs. dynamics)
+  district_scale: null
+
+phillips_sul:
+  hp_lambda: null    # e.g. 400 for annual, 1600 for quarterly data
+  r: 0.333           # share of initial period discarded
+  t_critical: -1.65  # critical value of the log t test
+  merge_clubs: true  # club merging procedure (Phillips & Sul 2009)
+
+robustness:
+  r_grid: [0.2, 0.25, 0.3, 0.333]
+  lambda_grid: []
+
+seed: 20261214
