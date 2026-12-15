@@ -1,15 +1,17 @@
 Repository associated to the clubs analysis 
 
-1. Prepare data
+1. Prepare data 10_prepare_data
    
    A) Load
-   - Idealista (private data) 
-   - Adrh ✓ 01_get_public_data -> from INE with ineAtlas (pablo guzman) package 
-   - Catastro
+   - Idealista (private data) (13_get_idealista)
+   - Adrh ✓ -> from INE with ineAtlas (pablo guzman) package (11_get_public_data)
+   - Catastro (12_get_catastro)
    
    B) Merge it
 
-3. Run clubs
+2. Run clubs 20_clubs
+
+   21_do_clubs : run les clubs au niveau aire métropolitaine et au niveau district, puor les prix de vente et de loyer, en niveau et en log (2x2x2 = 8 fois). Les paramètres sont inscrits dans config.yaml 
 
    A) Metropolitan level (ML) club
      - Sale prices
@@ -19,12 +21,12 @@ Repository associated to the clubs analysis
     - Sale prices
     - Rent prices
   
-5. Descriptives of ML / DL clubs for sales and rent
+3. Descriptives of ML / DL clubs for sales and rent
 
-6. Modelisation
+4. Modelisation
 
    A) Logit
 
    B) Probit (proba of being in same club)
 
-8. Spatial analysis 
+5. Spatial analysis 
