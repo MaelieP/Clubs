@@ -3,8 +3,8 @@ Repository associated to the clubs analysis
 1. Prepare data
    
    A) Load
-   - Idealista
-   - Adrh
+   - Idealista (private data) 
+   - Adrh ✓ 01_get_public_data -> from INE with ineAtlas (pablo guzman) package 
    - Catastro
    
    B) Merge it
