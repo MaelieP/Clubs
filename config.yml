@@ -19,6 +19,40 @@ phillips_sul:
 robustness:
   r_grid: [0.2, 0.25, 0.3, 0.333]
   lambda_grid: []
+  
+panels:
+  markets: [sale, rent]
+  urban_codes: [1]
+  min_listings: 5
+  min_valid_quarters: 20
+  max_gap: null            # null = any gap inside the series (Alex); 0 = no interpolation; 1, 2...
+  max_interp_share: null   # null = no limit (Alex); e.g. 0.1
+  start: {sale: null, rent: auto}   # null = first quarter; auto = coverage rule; or "2015Q1"
+  end: null
+  start_share: 0.5
+  base_quarter: "2022Q1"
+
+clubs:
+  markets: [sale, rent]
+  specs: [logs, levels]
+  hp_lambda: 1600
+  hac: AQSB
+  cstar: 0.3
+  cstar_method: incremental
+  cstar_increment: 0.1
+  cstar_cap: 1
+  merge: vLT
+  trim_area: 0.5
+  trim_district: 0.3333
+  min_dist_per_area: 5
+  cores: 4
+  use: merged              # or found
+  min_club_areas: 3
+  area_divergent: nearest  # or atypical
+  min_club_n: 10
+  min_club_share: 0.01
+  edge_quarters: 4
+
 s3:
   bucket: "mperier"   # your personal bucket on SSP Cloud
   raw: "clubes/raw"
