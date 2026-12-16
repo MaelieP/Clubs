@@ -48,10 +48,12 @@ clubs:
   cores: 4
   use: merged              # or found
   min_club_areas: 3
-  area_divergent: nearest  # or atypical
+  area_divergent: nearest     # or nearest (Alex), atypical
+  district_assign: nearest  # or nearest (Alex)  
   min_club_n: 10
   min_club_share: 0.01
   edge_quarters: 4
+
 
 s3:
   bucket: "mperier"   # your personal bucket on SSP Cloud

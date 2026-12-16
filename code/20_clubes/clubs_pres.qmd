@@ -1,0 +1,430 @@
+---
+title: "Convergence clubs of house prices"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    embed-resources: true
+    code-fold: true
+    code-summary: "Code"
+    fig-width: 10
+    fig-height: 5
+execute:
+  echo: false
+  warning: false
+  message: false
+params:
+  spec: "logs"       # specification of the clubs (logs; levels for robustness only)
+---
+ 
+<!--
+reports/clubs.qmd
+Presents the clubs computed by code/20_clubes/22_do_clubs.R (algorithm) and the
+describe script (final clubs). It only READS their outputs, so it renders fast.
+Sale and rent are shown together, in tabs.
+ 
+Render (from the project root, in a terminal):
+  quarto render reports/clubs.qmd --output clubs_logs.html
+-->
+ 
+```{r setup}
+source(here::here("code", "00_setup.R"))
+source(here::here("code", "utils", "maps.R"))
+suppressPackageStartupMessages({ library(ggplot2); library(knitr) })
+`%||%` <- function(a, b) if (is.null(a)) b else a
+ 
+sp <- params$spec
+S3_CLUBS <- file.path(S3_PROC, "clubs")
+S3_OUT   <- cfg$s3$output
+OUTC     <- file.path(S3_OUT, "clubs")
+EDGE     <- cfg$clubs$edge_quarters %||% 4
+ 
+tq    <- function(y, q) as.integer(y) * 4L + as.integer(q) - 1L
+qdate <- function(y, q) as.Date(sprintf("%d-%02d-01", as.integer(y), 3L * as.integer(q) - 2L))
+qlab  <- function(y, q) paste0(y, "Q", q)
+num   <- function(x, d = 1) formatC(x, digits = d, format = "f", big.mark = ",")
+num0  <- function(x, d) ifelse(is.na(x), "", num(x, d))
+pctl  <- function(x, d = 0) paste0(ifelse(round(x, d) > 0, "+", ""), num(x, d), "%")
+star  <- function(t) ifelse(is.na(t), "", paste0(num(t, 2), ifelse(t < -1.65, "*", "")))
+read_opt <- function(f) tryCatch(s3_read_csv(f, show_col_types = FALSE), error = function(e) NULL)
+out_kable <- function(x) { cat(x, sep = "\n"); cat("\n\n") }   # prints a table inside a results = "asis" chunk
+mk_lab <- c(sale = "Sale", rent = "Rent")
+ 
+th <- theme_minimal(base_size = 11) +
+  theme(legend.position = "bottom", panel.grid.minor = element_blank(), strip.text = element_text(face = "bold"))
+ 
+# ---- Inputs (all markets; all written by the scripts) ----
+pan_all   <- s3_read_parquet(file.path(S3_PROC, "panel_prices.parquet")) %>% mutate(t = tq(year, quarter))
+final_all <- s3_read_parquet(file.path(S3_CLUBS, "final_long.parquet"))
+memb_all  <- s3_read_parquet(file.path(S3_CLUBS, "membership_raw.parquet")) %>% filter(spec == sp)
+filt_all  <- s3_read_parquet(file.path(S3_CLUBS, "filtered_series.parquet")) %>% filter(spec == sp) %>% mutate(t = tq(year, quarter))
+areaq_all <- s3_read_parquet(file.path(S3_CLUBS, "area_prices_q.parquet")) %>% mutate(t = tq(year, quarter))
+relq_all  <- s3_read_parquet(file.path(S3_CLUBS, "district_relative_q.parquet")) %>% mutate(t = tq(year, quarter))
+ari_t     <- read_opt(file.path(OUTC, "comparison", "adjusted_rand_index.csv"))
+MARKETS   <- intersect(c("sale", "rent"), unique(final_all$market[final_all$spec == sp]))
+ 
+# Mean of the first / last EDGE quarters of each unit.
+edges <- function(d, unit, v) d %>% arrange(t) %>% group_by(.data[[unit]]) %>%
+  summarise(v0 = mean(head(.data[[v]], EDGE)), v1 = mean(tail(.data[[v]], EDGE)), .groups = "drop")
+ 
+# ---- Everything needed for one market, computed once ----
+ctx <- list()
+for (m in MARKETS) {
+  pan <- pan_all %>% filter(market == m)
+  fin <- final_all %>% filter(market == m, spec == sp)
+  fa  <- fin %>% filter(scale == "area"); fd <- fin %>% filter(scale == "district")
+  a_lv <- fa %>% filter(!is.na(club_final), label != "Atypical") %>% distinct(club_final, label) %>% arrange(club_final) %>% pull(label)
+  d_lv <- fd %>% filter(!is.na(club_final)) %>% distinct(club_final, label) %>% arrange(club_final) %>% pull(label)
+  d_info <- pan %>% distinct(dist_key, municipality, urban_area)
+  n_by_area <- d_info %>% count(urban_area, name = "n_dist")
+  d_growth <- edges(pan, "dist_key", "price_real") %>% transmute(dist_key, g = 100 * (v1 / v0 - 1))
+  ctx[[m]] <- list(
+    pan = pan, a_lv = a_lv, d_lv = d_lv, n_by_area = n_by_area,
+    cols_a = setNames(pal_area(length(a_lv)), a_lv), cols_d = setNames(pal_dist(length(d_lv)), d_lv),
+    area_tab = fa %>% left_join(n_by_area, by = c(unit = "urban_area")) %>%
+      mutate(g = 100 * (end / start - 1), assigned = divergent & !atypical,
+             label = factor(label, levels = unique(c(a_lv, "Atypical", "All areas")))),
+    dist_tab = fd %>% rename(dist_key = unit, r0 = start, r1 = end) %>%
+      left_join(d_growth, by = "dist_key") %>% left_join(d_info, by = "dist_key") %>%
+      mutate(label = factor(label, levels = c(d_lv, "Unassigned"))),
+    T11 = read_opt(file.path(OUTC, paste0(m, "_", sp), "T11_logt_area.csv")),
+    T21 = read_opt(file.path(OUTC, paste0(m, "_", sp), "T21_logt_district.csv")),
+    attr_t = read_opt(file.path(S3_OUT, "panels", paste0("attrition_", m, ".csv"))),
+    filt = filt_all %>% filter(market == m), areaq = areaq_all %>% filter(market == m), relq = relq_all %>% filter(market == m),
+    memb = memb_all %>% filter(market == m))
+}
+unit_lab <- function(m) ifelse(m == "sale", "€/m², real", "€/m² per month, real")
+ 
+logt_kable <- function(x, caption) {
+  x %>% transmute(Group = group, Units = units, b, SE = se, t, Verdict = verdict) %>%
+    kable(caption = caption, align = "lrrrrl")
+}
+```
+ 
+**Specification: `r sp`.** Rendered on `r format(Sys.Date())` from the outputs of the club scripts. Sale and rent are shown in tabs.
+ 
+# Data and settings
+ 
+::: {.panel-tabset}
+ 
+```{r data-tabs, results = "asis"}
+for (m in MARKETS) {
+  x <- ctx[[m]]$pan; f <- x %>% filter(t == min(t)) %>% slice(1); l <- x %>% filter(t == max(t)) %>% slice(1)
+  cat("\n\n## ", mk_lab[[m]], "\n\n", sep = "")
+  cat("The ", m, " panel covers **", n_distinct(x$dist_key), " census districts** in **", n_distinct(x$urban_area),
+      " urban areas**, from ", qlab(f$year, f$quarter), " to ", qlab(l$year, l$quarter), " (", n_distinct(x$t),
+      " quarters). Asking prices per m² from Idealista, in real terms (euros of ", cfg$panels$base_quarter %||% "2022Q1",
+      ", regional CPI). ", num(100 * mean(x$interpolated), 1), " % of the district-quarter prices are interpolated.\n\n", sep = "")
+  if (!is.null(ctx[[m]]$attr_t)) out_kable(kable(ctx[[m]]$attr_t, col.names = c("Step", "Districts", "% of initial"),
+                                                 caption = "Districts kept at each step of the panel"))
+}
+```
+ 
+:::
+ 
+```{r settings}
+cl <- cfg$clubs
+runs <- memb_all %>% distinct(market, scale, run) %>% arrange(market, scale)
+bind_rows(
+  tibble(Setting = c("Raw clubs used", "Divergent areas", "Districts of small clubs and divergent districts",
+                     "Smallest area club", "Smallest district club"),
+         Value = c(unique(final_all$raw_clubs_used), cl$area_divergent %||% "test", cl$district_assign %||% "test",
+                   paste(cl$min_club_areas %||% 3, "areas"),
+                   paste0("max(", cl$min_club_n %||% 10, ", ", 100 * (cl$min_club_share %||% 0.01), "% of districts)"))),
+  tibble(Setting = paste0("Run (", runs$market, ", ", runs$scale, ")"), Value = runs$run)) %>%
+  kable(caption = "Settings (from config.yml; the run names carry the algorithm settings)")
+```
+ 
+::: {.callout-note collapse="true"}
+## How to read the log t tables
+ 
+The log t test (Phillips and Sul 2007) regresses the change in the cross-sectional dispersion of a group on log time. **t < −1.65**: convergence rejected, the group is not a club. **b ≥ 2**: convergence in levels. **b significantly > 0**: relative convergence (common growth rates, shrinking dispersion). **b not different from 0**: the dispersion within the group is stable.
+ 
+The series are smoothed with a Hodrick-Prescott filter before the test, which makes the residuals of the regression very small: **t values far above 10 overstate precision** and should not be read as significance.
+:::
+ 
+# The Phillips and Sul procedure
+ 
+The tables follow the usual presentation of the method (Phillips and Sul 2009; Du 2017): the log t test on all units and the initial clubs found by the algorithm; the merging step, test by test; the final clubs. Merging follows von Lyncker and Thoennessen (2017), as implemented in the R package ConvergenceClubs: club i absorbs the next club k if t(group + k) > −1.65 and t(group + k) > t(k + next club); then each divergent unit joins the club with which it has the highest t above −1.65.
+ 
+```{r ps-tables-functions}
+ps_init  <- tryCatch(s3_read_parquet(file.path(S3_CLUBS, "ps_initial.parquet")),  error = function(e) NULL)
+ps_merge <- tryCatch(s3_read_parquet(file.path(S3_CLUBS, "ps_merging.parquet")),  error = function(e) NULL)
+ps_fin   <- tryCatch(s3_read_parquet(file.path(S3_CLUBS, "ps_final.parquet")),    error = function(e) NULL)
+unit_word <- c(area = "urban areas", district = "districts")
+ 
+ps_table1 <- function(sc) {
+  if (is.null(ps_init)) return(invisible(NULL))
+  ps_init %>% filter(spec == sp, scale == sc) %>% arrange(factor(market, levels = c("sale", "rent"))) %>%
+    transmute(Market = mk_lab[market], Group = group, Units = units, b = num0(b, 3), SE = num0(se, 3), t = star(t)) %>%
+    kable(align = "llrrrr", caption = paste0("Table 1 (", unit_word[[sc]], "). Log t test on all ", unit_word[[sc]],
+          ", initial clubs found by the algorithm, and divergent units. * convergence rejected (t < -1.65)."))
+}
+ps_table2 <- function(sc) {
+  if (is.null(ps_merge)) return(invisible(NULL))
+  x <- ps_merge %>% filter(spec == sp, scale == sc)
+  if (!nrow(x)) return(cat("No merging test: fewer than two initial clubs and no divergent unit.\n"))
+  x %>% arrange(factor(market, levels = c("sale", "rent")), factor(stage, levels = c("clubs", "divergent")), step) %>%
+    transmute(Market = mk_lab[market], Stage = ifelse(stage == "clubs", "Merging clubs", "Divergent units"), Step = step,
+              Tested = ifelse(stage == "clubs", tested, paste0(tested, " with ", club)),
+              b = num0(b, 3), t = num(t, 2),
+              `Next pair (t)` = ifelse(is.na(next_pair), "", paste0(next_pair, " (", num(t_next, 2), ")")),
+              Decision = decision) %>%
+    kable(align = "llrlrrll", caption = paste0("Table 2 (", unit_word[[sc]], "). Merging step, test by test, in the order of the procedure. ",
+          "For divergent units, the club with the highest t is shown."))
+}
+ps_table3 <- function(sc) {
+  if (is.null(ps_fin)) return(invisible(NULL))
+  ps_fin %>% filter(spec == sp, scale == sc) %>% arrange(factor(market, levels = c("sale", "rent"))) %>%
+    transmute(Market = mk_lab[market], Club = group, Units = units,
+              `Club after merging` = ifelse(is.na(merged_club), "", merged_club),
+              `Initial clubs` = ifelse(is.na(initial_clubs), "", initial_clubs),
+              `Joined by the log t test` = ifelse(is.na(divergent_joined_by_test), "", divergent_joined_by_test),
+              `Assigned afterwards` = ifelse(is.na(assigned_after) | assigned_after == 0, "",
+                                             if (sc == "area") paste0(assigned_after, " (", assigned_rule, "): ", assigned_units)
+                                             else paste0(assigned_after, " (", assigned_rule, ")")),
+              b = num0(b, 3), SE = num0(se, 3), t = star(t), Verdict = verdict) %>%
+    kable(align = "llrllrlrrrl",
+          caption = paste0("Table 3 (", unit_word[[sc]], "). Final clubs. Club after merging: number of the club in Table 2. ",
+                           "Initial clubs: clubs of the algorithm (Table 1) merged into this one. ",
+                           "Joined by the log t test: divergent units added during merging. ",
+                           "Assigned afterwards: ", if (sc == "area") "divergent areas left by the procedure" else
+                             "divergent districts and districts of clubs below the minimum size",
+                           ", assigned by the rule shown; with this assignment a club may no longer pass the log t test (*)."))
+}
+```
+ 
+## Urban areas
+ 
+```{r ps-area}
+ps_table1("area")
+ps_table2("area")
+ps_table3("area")
+```
+ 
+## Districts
+ 
+The series of a district is its price relative to its urban area; all districts enter one national run.
+ 
+```{r ps-district}
+ps_table1("district")
+ps_table2("district")
+ps_table3("district")
+```
+ 
+# Metropolitan clubs
+ 
+Clubs are numbered by mean real growth, highest first. Real growth: mean real price of the last `r EDGE` quarters over the first `r EDGE` quarters, cumulated over the period. Areas marked † were left divergent by the procedure and assigned afterwards.
+ 
+```{r area-functions}
+area_summary_table <- function(m) {
+  ctx[[m]]$area_tab %>% group_by(Club = label) %>%
+    summarise(Areas = n(), Districts = sum(n_dist, na.rm = TRUE),
+              `Price start` = num(mean(start), 0), `Price end` = num(mean(end), 0),
+              `Real growth, mean` = pctl(mean(g), 1), `SD (pp)` = num(sd(g), 1),
+              `Min; max` = paste0(num(min(g), 0), "; ", num(max(g), 0)),
+              `Areas with real loss` = paste0(num(100 * mean(g < 0), 0), "%"),
+              `Assigned †` = sum(assigned), .groups = "drop") %>%
+    kable(caption = paste0("Metropolitan clubs, ", m, ": real price (", unit_lab(m), ", mean of the first and last ",
+                           EDGE, " quarters) and real growth"))
+}
+area_members_table <- function(m) {
+  ctx[[m]]$area_tab %>% arrange(label, desc(g)) %>%
+    mutate(name = paste0(unit, ifelse(assigned, " †", ""), " (", pctl(g, 0), ")")) %>%
+    group_by(Club = label) %>% summarise(Areas = n(), `Urban areas (real growth)` = paste(name, collapse = ", "), .groups = "drop") %>%
+    kable(caption = paste0("Members of each metropolitan club, ", m, ", by real growth. † = assigned after the procedure."))
+}
+area_logt_table <- function(m) {
+  if (is.null(ctx[[m]]$T11)) return(NULL)
+  logt_kable(ctx[[m]]$T11, paste0("Log t test, metropolitan clubs, ", m, " (final clubs)"))
+}
+area_paths_plot <- function(m) {
+  x <- ctx[[m]]; a_lv <- x$a_lv
+  hm <- x$filt %>% filter(scale == "area") %>% group_by(t) %>% mutate(h_rel = h / mean(h)) %>% ungroup() %>%
+    left_join(x$area_tab %>% select(unit, label, n_dist), by = "unit") %>% filter(label %in% a_lv) %>%
+    mutate(date = qdate(year, quarter), label = factor(label, levels = a_lv))
+  top5 <- x$area_tab %>% filter(label %in% a_lv) %>% group_by(label) %>% slice_max(n_dist, n = 5, with_ties = FALSE) %>% pull(unit)
+  ggplot(hm, aes(date, h_rel, group = unit, colour = label)) + geom_hline(yintercept = 1, linetype = 2, colour = "grey60") +
+    geom_line(alpha = 0.35, linewidth = 0.4) +
+    stat_summary(aes(group = label), fun = mean, geom = "line", linewidth = 1.3) +
+    geom_text(data = hm %>% filter(t == max(t), unit %in% top5), aes(label = unit),
+              hjust = 0, nudge_x = 60, size = 2.6, show.legend = FALSE, check_overlap = TRUE) +
+    facet_wrap(~ label, nrow = 1) + scale_colour_manual(values = x$cols_a, guide = "none") +
+    scale_x_date(expand = expansion(mult = c(0.02, 0.35))) +
+    labs(x = NULL, y = if (sp == "logs") "h (filtered log real price / mean of all areas)" else "h (filtered real price / mean of all areas)",
+         title = paste0("Metropolitan clubs, ", m, ": transition paths"),
+         subtitle = "Thick line: club mean. Named: the 5 areas with most districts in each club.") + th
+}
+area_prices_plot <- function(m) {
+  x <- ctx[[m]]
+  x$areaq %>% inner_join(x$area_tab %>% filter(label %in% x$a_lv) %>% select(unit, label), by = c(urban_area = "unit")) %>%
+    group_by(label, year, quarter) %>% summarise(p = mean(p_area), .groups = "drop") %>%
+    mutate(date = qdate(year, quarter), label = factor(label, levels = x$a_lv)) %>%
+    ggplot(aes(date, p, colour = label)) + geom_line(linewidth = 1.1) +
+    scale_colour_manual(values = x$cols_a, name = NULL) +
+    labs(x = NULL, y = unit_lab(m), title = paste0("Mean real price by metropolitan club, ", m)) + th
+}
+```
+ 
+::: {.panel-tabset}
+ 
+```{r area-tabs, results = "asis", fig.height = 5.5}
+for (m in MARKETS) {
+  cat("\n\n## ", mk_lab[[m]], "\n\n", sep = "")
+  a <- ctx[[m]]$area_tab
+  cat("**", length(ctx[[m]]$a_lv), " metropolitan clubs**",
+      if (any(a$atypical)) paste0(" and ", sum(a$atypical), " atypical areas") else "", ". ",
+      if (sum(a$assigned)) paste0(sum(a$assigned), " areas left divergent by the procedure were assigned afterwards: ",
+                                  paste(a$unit[a$assigned], collapse = ", "), ".") else "No area was assigned after the procedure.",
+      "\n\n", sep = "")
+  out_kable(area_summary_table(m))
+  out_kable(area_members_table(m))
+  lt <- area_logt_table(m); if (!is.null(lt)) out_kable(lt)
+  print(area_paths_plot(m)); cat("\n\n")
+  print(area_prices_plot(m)); cat("\n\n")
+}
+```
+ 
+:::
+ 
+## Map
+ 
+The map shows both markets. Club numbers are those of the labels above (Metro 1 = highest real growth). Each urban area is drawn with its real shape and a circle whose area is proportional to its population (ADRH). Grey: areas without a club.
+ 
+```{r area-map, fig.width = 11, fig.height = 6.5}
+map_layers_ok <- s3_exists(file.path(S3_PROC, "geo", "map_layers.gpkg"))
+if (map_layers_ok) map_areas(final_all, spec = sp, markets = MARKETS) else cat("Map layers not found: run 24_map_layers.R first.\n")
+```
+ 
+# District clubs
+ 
+District clubs group districts that converge to the same **price relative to their own urban area** (p_district / p_area), whatever their area. Clubs are numbered by final relative price, lowest first: "Club 1 (0.44)" ends on average at 44 % of the price of its area.
+ 
+```{r district-functions}
+district_summary_table <- function(m) {
+  d <- ctx[[m]]$dist_tab
+  topm <- d %>% count(label, municipality) %>% group_by(label) %>% slice_max(n, n = 4, with_ties = FALSE) %>%
+    summarise(`Main municipalities` = paste(sprintf("%s (%d)", municipality, n), collapse = ", "), .groups = "drop")
+  d %>% group_by(label) %>%
+    summarise(Districts = n(), Share = paste0(num(100 * n() / nrow(d), 1), "%"), Areas = n_distinct(urban_area),
+              `Relative price (district / area), start` = num(mean(r0), 2),
+              `Relative price (district / area), end` = num(mean(r1), 2),
+              `Own real price growth, mean` = pctl(mean(g, na.rm = TRUE), 1),
+              `Own real price growth, median` = pctl(median(g, na.rm = TRUE), 1),
+              `Districts whose real price fell` = paste0(num(100 * mean(g < 0, na.rm = TRUE), 0), "%"), .groups = "drop") %>%
+    left_join(topm, by = "label") %>% rename(Club = label, `Main municipalities (districts in the club)` = `Main municipalities`) %>%
+    kable(caption = paste0("District clubs, ", m, ". Relative price: district price / price of its urban area (mean of the first and last ",
+                           EDGE, " quarters). Own real price growth: change in the district's own real price over the period, not relative to its area."))
+}
+district_logt_table <- function(m) {
+  if (is.null(ctx[[m]]$T21)) return(NULL)
+  logt_kable(ctx[[m]]$T21, paste0("Log t test, district clubs, ", m, " (final clubs)"))
+}
+district_paths_plot <- function(m) {
+  x <- ctx[[m]]; d_lv <- x$d_lv
+  hd <- x$filt %>% filter(scale == "district") %>% group_by(t) %>% mutate(h_rel = h / mean(h)) %>% ungroup() %>%
+    inner_join(x$dist_tab %>% filter(label %in% d_lv) %>% select(dist_key, label), by = c(unit = "dist_key")) %>%
+    mutate(date = qdate(year, quarter))
+  n_club <- table(factor(x$dist_tab$label[x$dist_tab$label %in% d_lv], levels = d_lv))
+  facet_lv <- paste0(d_lv, " · ", n_club[d_lv], " districts")
+  hd <- hd %>% mutate(facet = factor(paste0(label, " · ", n_club[as.character(label)], " districts"), levels = facet_lv))
+  set.seed(1)   # individual paths: a random sample of at most 1,500 districts
+  smp <- sample(unique(hd$unit), min(1500, n_distinct(hd$unit)))
+  ggplot(hd, aes(date, h_rel)) +
+    geom_hline(yintercept = 1, linetype = 2, colour = "grey60") +
+    geom_line(data = hd %>% filter(unit %in% smp), aes(group = unit), colour = "grey80", linewidth = 0.15, alpha = 0.5) +
+    stat_summary(aes(colour = label), fun = mean, geom = "line", linewidth = 1.2) +
+    facet_wrap(~ facet, nrow = 1) + scale_colour_manual(values = x$cols_d, guide = "none") +
+    labs(x = NULL, y = "h (filtered relative price / mean of all districts)",
+         title = paste0("District clubs, ", m, ": transition paths"),
+         subtitle = "Grey: individual districts (random sample of at most 1,500). Colour: club mean.") + th
+}
+district_relprice_plot <- function(m) {
+  x <- ctx[[m]]
+  x$relq %>% inner_join(x$dist_tab %>% filter(label %in% x$d_lv) %>% select(dist_key, label), by = "dist_key") %>%
+    group_by(label, year, quarter) %>% summarise(r = mean(rel), .groups = "drop") %>%
+    mutate(date = qdate(year, quarter), label = factor(label, levels = x$d_lv)) %>%
+    ggplot(aes(date, r, colour = label)) + geom_hline(yintercept = 1, linetype = 2, colour = "grey50") +
+    geom_line(linewidth = 1) + scale_y_log10() + scale_colour_manual(values = x$cols_d, name = NULL) +
+    labs(x = NULL, y = "Price relative to its area (log scale)", title = paste0("Mean relative price by district club, ", m)) + th
+}
+district_composition_plot <- function(m) {
+  x <- ctx[[m]]
+  big <- x$dist_tab %>% count(urban_area, sort = TRUE) %>% slice_head(n = 15) %>% pull(urban_area)
+  x$dist_tab %>% filter(urban_area %in% big, label %in% x$d_lv) %>% count(urban_area, label) %>%
+    group_by(urban_area) %>% mutate(share = n / sum(n), total = sum(n)) %>% ungroup() %>%
+    mutate(urban_area = reorder(paste0(urban_area, " (", total, ")"), total)) %>%
+    ggplot(aes(share, urban_area, fill = label)) + geom_col(width = 0.75) +
+    scale_fill_manual(values = x$cols_d, name = NULL) + scale_x_continuous(labels = scales::percent) +
+    labs(x = "Share of the area's districts", y = NULL,
+         title = paste0("District clubs in the 15 urban areas with most districts, ", m)) + th
+}
+```
+ 
+::: {.panel-tabset}
+ 
+```{r district-tabs, results = "asis", fig.height = 5.5}
+for (m in MARKETS) {
+  cat("\n\n## ", mk_lab[[m]], "\n\n", sep = "")
+  d <- ctx[[m]]$dist_tab
+  cat("The ", nrow(d), " districts of the ", n_distinct(d$urban_area), " areas with at least ",
+      cfg$clubs$min_dist_per_area %||% 5, " districts form **", length(ctx[[m]]$d_lv), " clubs**. ",
+      sum(d$folded), " districts came from clubs below the minimum size and ", sum(d$divergent), " were divergent",
+      if (any(d$label == "Unassigned", na.rm = TRUE)) paste0("; ", sum(d$label == "Unassigned", na.rm = TRUE), " are left unassigned") else "",
+      ".\n\n", sep = "")
+  out_kable(district_summary_table(m))
+  lt <- district_logt_table(m); if (!is.null(lt)) out_kable(lt)
+  print(district_paths_plot(m)); cat("\n\n")
+  print(district_relprice_plot(m)); cat("\n\n")
+  print(district_composition_plot(m)); cat("\n\n")
+}
+```
+ 
+:::
+ 
+## Maps
+ 
+One map per urban area with district clubs, sale and rent side by side. Club numbers are those of the labels above (Club 1 = lowest relative price). Grey: districts without a club (no Idealista series in the panel, or left unassigned). Thin dark lines: municipal borders.
+ 
+```{r district-map-list}
+# All urban areas with district clubs, largest first. To map only some of them, e.g.:
+# areas_to_map <- c("Madrid", "Barcelona", "Valencia")
+areas_to_map <- if (map_layers_ok) district_map_areas(final_all, spec = sp) else character(0)
+```
+ 
+::: {.panel-tabset}
+ 
+```{r district-maps, results = "asis", fig.width = 11, fig.height = 6}
+for (a in areas_to_map) {
+  cat("\n\n### ", a, "\n\n", sep = "")
+  print(map_districts(final_all, a, spec = sp, markets = MARKETS))
+  cat("\n\n")
+  out_kable(kable(area_context(final_all, a, spec = sp, markets = MARKETS), align = "l",
+                  caption = "The urban area: districts (2011 edition), districts with a district club, metropolitan club and own real price growth († = assigned after the procedure)."))
+}
+```
+ 
+:::
+ 
+# Robustness
+ 
+```{r robustness}
+if (!is.null(ari_t)) ari_t %>%
+  kable(col.names = c("Comparison", "Scale", "Common units", "Adjusted Rand index"),
+        caption = "Agreement between runs (1 = same grouping, about 0 = no more than chance)")
+```
+ 
+::: {.panel-tabset}
+ 
+```{r found-vs-merged, results = "asis"}
+for (m in MARKETS) {
+  cat("\n\n## ", mk_lab[[m]], "\n\n", sep = "")
+  out_kable(ctx[[m]]$memb %>% filter(scale == "district") %>% count(`Club found` = club_found, `Club after merging` = club_merged) %>%
+              kable(caption = paste0("Districts, ", m, ": clubs found by the algorithm vs clubs after merging (algorithm numbers)")))
+}
+```
+ 
+:::
+ 

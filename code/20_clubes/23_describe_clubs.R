@@ -1,8 +1,9 @@
 # ==============================================================================
 # 03_describe_clubs.R   (code/02_clubs/)
-# Turns the raw clubs of 02_find_clubs.R into final, labelled clubs, and
-# describes them: log t test of every final club, descriptive tables,
-# transition-path figures, and comparisons between runs.
+# Turns the raw clubs of 02_find_clubs.R into final, labelled clubs, tests
+# every final club (log t), writes the one-row-per-unit tables, and compares
+# runs. CALCULATION ONLY: descriptive tables, figures and comments are in the
+# Quarto report reports/clubs.qmd, which reads what this script writes.
 #
 # Adapted from Alex's CC_2_clubes_metro_distrito.R (UGR MoViVes Lab),
 # sections 2.1-2.5 and 3. The two-scale analysis (variance decomposition,
@@ -13,15 +14,25 @@
 #   Which raw clubs: clubs: use = "found" (clubs of the algorithm) or "merged"
 #   (after merging adjacent clubs). Merging can turn converging clubs into
 #   groups with stable dispersion (b not different from 0): compare both.
+#   Assigning a unit to a club after the algorithm, two rules:
+#     "test"     (default) the unit joins a club only if the club with it still
+#                passes the log t test (von Lyncker and Thoennessen 2017: the pair
+#                unit x club with the highest t above -1.65 first, then repeat);
+#                units that pass with no club are left out. Same criterion as the
+#                algorithm, so final clubs keep passing the test. With use: merged,
+#                ConvergenceClubs has already done this for divergent units
+#                (mergeDivergent = TRUE in 02_find_clubs.R).
+#     "nearest"  Alex's rule: closest mean real growth (areas) or closest final
+#                relative price (districts). Final clubs may then FAIL the test.
 #   Areas
 #     - clubs with fewer than clubs: min_club_areas areas are "Atypical";
-#     - divergent areas go to the club with the closest mean real growth
-#       (clubs: area_divergent = "nearest") or are "Atypical" ("atypical");
+#     - divergent areas: clubs: area_divergent = "test", "nearest" or "atypical"
+#       (left out); areas left out are "Atypical";
 #     - labels by mean real growth, highest first: "Metro 1 (+55% real)".
 #   Districts
-#     - clubs smaller than max(clubs: min_club_n, clubs: min_club_share x N)
-#       are folded into the club with the closest final relative price;
-#     - divergent districts go to the club with the closest final relative price;
+#     - clubs smaller than max(clubs: min_club_n, clubs: min_club_share x N),
+#       and divergent districts: clubs: district_assign = "test" (left
+#       "Unassigned" if they pass with no club) or "nearest";
 #     - labels by final relative price, lowest first: "Club 1 (0.44)".
 #   Start / end values = mean of the first / last clubs: edge_quarters quarters.
 #
@@ -48,17 +59,16 @@
 #   processed/clubs/final_long.parquet every unit x run: raw club, final club,
 #                                      label, divergent / folded / atypical flags,
 #                                      start and end values
-#   output/clubs/<market>_<spec>/      T11 area log t, T12 area descriptives,
-#                                      T21 district log t, T22 district descriptives,
-#                                      F11 / F21 transition paths (png)
+#   output/clubs/<market>_<spec>/      T11 area log t, T21 district log t
 #   output/clubs/comparison/           logs vs levels, sale vs rent: cross-tables
 #                                      and adjusted Rand index (1 = same grouping)
 #
-# NEEDS IN config.yml (defaults = Alex's values; "use" has no equivalent in his script)
+# NEEDS IN config.yml (defaults = Alex's values, except the assignment rules)
 #   clubs:
 #     use: merged                # or found
 #     min_club_areas: 3
-#     area_divergent: nearest    # or atypical
+#     area_divergent: test       # or nearest (Alex), atypical
+#     district_assign: test      # or nearest (Alex)
 #     min_club_n: 10
 #     min_club_share: 0.01
 #     edge_quarters: 4
@@ -68,8 +78,7 @@
 source("code/00_setup.R")
 
 if (!requireNamespace("ConvergenceClubs", quietly = TRUE)) install.packages("ConvergenceClubs")
-if (!requireNamespace("ggplot2", quietly = TRUE)) install.packages("ggplot2")
-suppressPackageStartupMessages({ library(ConvergenceClubs); library(ggplot2) })
+suppressPackageStartupMessages(library(ConvergenceClubs))
 
 `%||%` <- function(a, b) if (is.null(a)) b else a
 
@@ -80,7 +89,10 @@ suppressPackageStartupMessages({ library(ConvergenceClubs); library(ggplot2) })
 CL <- cfg$clubs %||% list()
 USE       <- CL$use %||% "merged"
 MIN_AREAS <- CL$min_club_areas %||% 3
-AREA_DIV  <- CL$area_divergent %||% "nearest"
+AREA_DIV  <- CL$area_divergent %||% "test"
+DIST_ASSIGN <- CL$district_assign %||% "test"
+if (!AREA_DIV %in% c("test", "nearest", "atypical")) stop("clubs: area_divergent must be test, nearest or atypical")
+if (!DIST_ASSIGN %in% c("test", "nearest")) stop("clubs: district_assign must be test or nearest")
 MIN_N     <- CL$min_club_n %||% 10
 MIN_SHARE <- CL$min_club_share %||% 0.01
 EDGE      <- CL$edge_quarters %||% 4
@@ -96,9 +108,6 @@ tq <- function(y, q) as.integer(y) * 4L + as.integer(q) - 1L
 fmt <- function(x, d = 2) ifelse(is.na(x), "", formatC(x, digits = d, format = "f"))
 pct <- function(x, d = 0) paste0(ifelse(round(x, d) > 0, "+", ""), formatC(x, digits = d, format = "f"), "%")
 s3_csv <- function(x, object) { f <- file.path(TMP, basename(object)); write_csv(x, f); s3_upload(f, object) }
-s3_png <- function(p, object, w, h) {
-  f <- file.path(TMP, basename(object)); ggsave(f, p, width = w, height = h, dpi = 200, bg = "white"); s3_upload(f, object)
-}
 
 # Mean of the first / last EDGE values of a series ordered in time.
 edge_vals <- function(d, unit, v) d %>% arrange(t) %>% group_by(.data[[unit]]) %>%
@@ -136,6 +145,34 @@ logt_table <- function(Hf, Hr, groups, levels_, trim, all_label) {
 fmt_logt <- function(d) d %>% mutate(across(c(b, se, b_unfiltered, se_unfiltered), ~ fmt(.x, 3)),
                                      across(c(t, t_unfiltered), ~ fmt(.x, 2)))
 
+# Assigns units to clubs with the log t test (von Lyncker and Thoennessen 2017,
+# the rule ConvergenceClubs applies to divergent units when merging):
+#   1. for every unit to assign and every candidate club, t of the log t test on
+#      the club plus that unit;
+#   2. the pair with the highest t above -1.65 is accepted: the unit joins the club;
+#   3. repeat until no pair passes. Units left are not assigned (NA).
+# club: named vector (names = units), club id or NA for the units to assign.
+assign_by_test <- function(H, club, cand, trim) {
+  todo <- names(club)[is.na(club)]
+  if (!length(todo) || !length(cand)) return(club)
+  tval <- function(d, k) {
+    u <- c(names(club)[!is.na(club) & club == k], d)
+    if (!all(u %in% rownames(H))) return(NA_real_)
+    logt(H[u, , drop = FALSE], trim)$t
+  }
+  tm <- matrix(NA_real_, length(todo), length(cand), dimnames = list(todo, as.character(cand)))
+  for (k in cand) for (d in todo) tm[d, as.character(k)] <- tval(d, k)
+  repeat {
+    if (!nrow(tm) || all(is.na(tm)) || max(tm, na.rm = TRUE) <= -1.65) break
+    ij <- which(tm == max(tm, na.rm = TRUE), arr.ind = TRUE)[1, ]
+    d <- rownames(tm)[ij[1]]; k <- colnames(tm)[ij[2]]
+    club[d] <- as.integer(k)
+    tm <- tm[-ij[1], , drop = FALSE]
+    for (dd in rownames(tm)) tm[dd, k] <- tval(dd, as.integer(k))   # only the club that changed
+  }
+  club
+}
+
 # Adjusted Rand index: agreement between two groupings of the same units
 # (1 = identical, about 0 = no more than chance). Club numbers do not matter.
 ari <- function(a, b) {
@@ -146,8 +183,6 @@ ari <- function(a, b) {
   (sij - e) / ((sa + sb) / 2 - e)
 }
 
-th <- theme_minimal(base_size = 11) +
-  theme(legend.position = "bottom", panel.grid.minor = element_blank(), strip.text = element_text(face = "bold"))
 
 
 # ==============================================================================
@@ -170,7 +205,11 @@ message("Raw clubs used: ", USE, " | runs: ", paste(runs$market, runs$spec, coll
 describe_run <- function(m, sp) {
   tag <- paste(m, sp, sep = "_"); step(paste0("2. ", tag))
   OUT <- file.path(S3_OUTC, tag)
-  sub_t <- sprintf("Idealista, %s, %s; raw clubs: %s; HAC %s", m, sp, USE, HAC)
+  
+  # Series that entered the algorithm (filtered), used by the log t tests below.
+  fa <- filt %>% filter(market == m, spec == sp, scale == "area")
+  fd <- filt %>% filter(market == m, spec == sp, scale == "district")
+  Hfa <- to_mat(fa, "unit", "h"); Hfd <- to_mat(fd, "unit", "h")
   
   # ---------- 2.1 Area clubs ----------
   aq <- areaq %>% filter(market == m)
@@ -183,15 +222,25 @@ describe_run <- function(m, sp) {
     message("No area club with >= ", MIN_AREAS, " areas: all areas treated as one group")
     ma <- ma %>% mutate(club_final = 1L, label = "All areas", atypical = FALSE)
   } else {
-    near_g <- function(x) cs$club_raw[which.min(abs(cs$g - x))]
-    ma <- ma %>% mutate(club_use = ifelse(divergent & AREA_DIV == "nearest", vapply(g, near_g, numeric(1)), club_raw))
+    if (AREA_DIV == "test") {
+      # Divergent areas join a club only if the club with them passes the log t test.
+      # Areas of clubs that are too small stay Atypical.
+      cand <- ma %>% filter(divergent | club_raw %in% cs$club_raw)
+      res  <- assign_by_test(Hfa, setNames(cand$club_raw, cand$unit), cs$club_raw, TRIM[["area"]])
+      ma <- ma %>% mutate(club_use = unname(res[unit]))
+      message(sum(ma$divergent), " divergent areas: ", sum(ma$divergent & !is.na(ma$club_use)),
+              " joined a club by the log t test, ", sum(ma$divergent & is.na(ma$club_use)), " left Atypical")
+    } else {
+      near_g <- function(x) cs$club_raw[which.min(abs(cs$g - x))]
+      ma <- ma %>% mutate(club_use = ifelse(divergent & AREA_DIV == "nearest", vapply(g, near_g, numeric(1)), club_raw))
+    }
     lab <- ma %>% filter(club_use %in% cs$club_raw) %>% group_by(club_use) %>% summarise(g = mean(g), .groups = "drop") %>%
       arrange(desc(g)) %>% mutate(club_final = row_number(), label = sprintf("Metro %d (%s real)", club_final, pct(g)))
     ma <- ma %>% left_join(select(lab, club_use, club_final, label), by = "club_use") %>%
       mutate(atypical = is.na(club_final), label = ifelse(atypical, "Atypical", label)) %>% select(-club_use)
   }
   a_lv <- ma %>% filter(!atypical) %>% distinct(club_final, label) %>% arrange(club_final) %>% pull(label)
-  if (any(ma$divergent)) message(sum(ma$divergent), " divergent areas (", AREA_DIV, ")")
+  if (any(ma$divergent) && AREA_DIV != "test") message(sum(ma$divergent), " divergent areas (", AREA_DIV, ")")
   
   # ---------- 2.2 District clubs ----------
   rq <- relq %>% filter(market == m)
@@ -202,85 +251,66 @@ describe_run <- function(m, sp) {
   min_size <- max(MIN_N, ceiling(MIN_SHARE * nrow(dd)))
   big <- cd %>% filter(n >= min_size) %>% arrange(r1) %>% mutate(club_final = row_number())
   if (nrow(big) < 1) { message(tag, ": no district club with >= ", min_size, " districts: skipped"); return(NULL) }
-  near_r <- function(r) big$club_final[which.min(abs(big$r1 - r))]
-  cd <- cd %>% mutate(club_final = vapply(r1, near_r, integer(1)))
-  dd <- dd %>% left_join(select(cd, club_raw, club_final), by = "club_raw") %>%
-    mutate(folded = !divergent & !club_raw %in% big$club_raw,
-           club_final = ifelse(divergent, vapply(r1, near_r, integer(1)), club_final))
-  dlab <- dd %>% group_by(club_final) %>% summarise(r1 = mean(r1), .groups = "drop") %>%
+  dd <- dd %>% mutate(folded = !divergent & !club_raw %in% big$club_raw)
+  if (DIST_ASSIGN == "test") {
+    # Districts of small clubs and divergent districts join a big club only if
+    # the club with them passes the log t test; otherwise they stay Unassigned.
+    res <- assign_by_test(Hfd, setNames(ifelse(dd$club_raw %in% big$club_raw, dd$club_raw, NA), dd$unit),
+                          big$club_raw, TRIM[["district"]])
+    dd <- dd %>% mutate(club_final = big$club_final[match(unname(res[unit]), big$club_raw)])
+  } else {
+    near_r <- function(r) big$club_final[which.min(abs(big$r1 - r))]
+    cd <- cd %>% mutate(club_final = vapply(r1, near_r, integer(1)))
+    dd <- dd %>% left_join(select(cd, club_raw, club_final), by = "club_raw") %>%
+      mutate(club_final = ifelse(divergent, vapply(r1, near_r, integer(1)), club_final))
+  }
+  dlab <- dd %>% filter(!is.na(club_final)) %>% group_by(club_final) %>% summarise(r1 = mean(r1), .groups = "drop") %>%
     mutate(label = sprintf("Club %d (%s)", club_final, fmt(r1, 2)))
-  dd <- dd %>% left_join(select(dlab, club_final, label), by = "club_final")
+  dd <- dd %>% left_join(select(dlab, club_final, label), by = "club_final") %>%
+    mutate(label = ifelse(is.na(club_final), "Unassigned", label))
   d_lv <- dlab$label
-  message(sprintf("Districts: %d raw clubs -> %d final clubs (min size %d); %d folded, %d divergent assigned",
-                  nrow(cd), nrow(big), min_size, sum(dd$folded), sum(dd$divergent)))
+  to_assign <- dd$folded | dd$divergent
+  message(sprintf("Districts: %d raw clubs -> %d final clubs (min size %d); %d districts of small clubs, %d divergent; %s: %d assigned, %d unassigned",
+                  nrow(cd), nrow(big), min_size, sum(dd$folded), sum(dd$divergent), DIST_ASSIGN,
+                  sum(to_assign & !is.na(dd$club_final)), sum(to_assign & is.na(dd$club_final))))
   
   # ---------- 2.3 Log t tables ----------
-  fa <- filt %>% filter(market == m, spec == sp, scale == "area")
-  fd <- filt %>% filter(market == m, spec == sp, scale == "district")
-  Hfa <- to_mat(fa, "unit", "h"); Hfd <- to_mat(fd, "unit", "h")
   # Unfiltered series: log area price (logs) or area price (levels); relative price for districts.
   Hra <- to_mat(aq %>% mutate(v = if (sp == "logs") log(p_area) else p_area), "urban_area", "v")
   Hrd <- to_mat(rq, "dist_key", "rel")
   T11 <- logt_table(Hfa, Hra, setNames(ma$label, ma$unit), c(a_lv, "Atypical"), TRIM[["area"]], "All areas")
-  T21 <- logt_table(Hfd, Hrd, setNames(dd$label, dd$unit), d_lv, TRIM[["district"]], "All districts")
+  T21 <- logt_table(Hfd, Hrd, setNames(dd$label, dd$unit), c(d_lv, "Unassigned"), TRIM[["district"]], "All districts")
+  
+  # Table 3: composition of every final club. Units come from
+  #   - the initial clubs of the algorithm (initial_clubs: their numbers);
+  #   - divergent units joined by the log t test during merging (vLT,
+  #     mergeDivergent; only with use: merged);
+  #   - units assigned in THIS script (divergent units still left after
+  #     merging, districts of small clubs), with the rule given in assigned_rule.
+  mm <- memb %>% filter(market == m, spec == sp) %>%
+    transmute(scale, unit, club_found, club_m = if (USE == "merged") club_merged else club_found)
+  compo <- function(x, sc, assigned, rule) x %>% mutate(assigned_here = assigned) %>%
+    left_join(mm %>% filter(scale == sc) %>% select(-scale), by = "unit") %>%
+    mutate(joined_by_test = is.na(club_found) & !is.na(club_m)) %>%
+    group_by(group = label) %>%
+    summarise(merged_club = paste(sort(unique(club_m[!is.na(club_m) & !assigned_here])), collapse = "+"),
+              initial_clubs = paste(sort(unique(club_found[!is.na(club_found) & !assigned_here])), collapse = "+"),
+              from_initial_clubs = sum(!is.na(club_found) & !assigned_here),
+              divergent_joined_by_test = sum(joined_by_test & !assigned_here),
+              assigned_after = sum(assigned_here),
+              assigned_units = paste(unit[assigned_here], collapse = ", "), .groups = "drop") %>%
+    mutate(assigned_rule = ifelse(assigned_after > 0, rule, ""))
+  rule_a <- c(nearest = "closest mean real growth", test = "log t test", atypical = "")[[AREA_DIV]]
+  rule_d <- c(nearest = "closest final relative price", test = "log t test")[[DIST_ASSIGN]]
+  T11 <- T11 %>% left_join(compo(ma, "area", ma$divergent & !ma$atypical, rule_a), by = "group")
+  T21 <- T21 %>% left_join(compo(dd, "district", (dd$divergent | dd$folded) & !is.na(dd$club_final), rule_d), by = "group")
+  ps_final[[tag]] <<- bind_rows(mutate(T11, scale = "area"), mutate(T21, scale = "district")) %>%
+    mutate(market = m, spec = sp, .before = 1)
+  
   s3_csv(fmt_logt(T11), file.path(OUT, "T11_logt_area.csv"))
   s3_csv(fmt_logt(T21), file.path(OUT, "T21_logt_district.csv"))
   print(as.data.frame(T21 %>% select(group, units, b, t, verdict, b_unfiltered, verdict_unfiltered) %>%
                         mutate(across(c(b, t, b_unfiltered), ~ round(.x, 3)))), row.names = FALSE)
-  
-  # ---------- 2.4 Descriptives ----------
-  pm <- pan %>% filter(market == m)
-  n_by_area <- pm %>% distinct(dist_key, urban_area) %>% count(urban_area, name = "n_dist")
-  T12 <- ma %>% left_join(n_by_area, by = c(unit = "urban_area")) %>%
-    group_by(label = factor(label, levels = c(a_lv, "Atypical", "All areas"))) %>%
-    summarise(areas = n(), districts = sum(n_dist, na.rm = TRUE), divergent_assigned = sum(divergent & !atypical),
-              price_start = fmt(mean(p0)), price_end = fmt(mean(p1)),
-              real_growth_mean_pct = fmt(mean(g), 1), real_growth_sd_pp = fmt(sd(g), 1),
-              real_growth_min_max = paste0(fmt(min(g), 0), "; ", fmt(max(g), 0)),
-              areas_with_real_loss_pct = fmt(100 * mean(g < 0), 0),
-              largest_areas = paste(head(unit[order(-n_dist)], 5), collapse = ", "), .groups = "drop")
-  s3_csv(T12, file.path(OUT, "T12_area_descriptives.csv"))
-  
-  pg <- edge_vals(pm, "dist_key", "price_real") %>% transmute(unit = dist_key, p0 = v0, p1 = v1, g = 100 * (v1 / v0 - 1))
-  muni <- pm %>% distinct(dist_key, municipality, urban_area)
-  dd <- dd %>% left_join(pg, by = "unit") %>% left_join(muni, by = c(unit = "dist_key"))
-  topm <- dd %>% count(label, municipality) %>% group_by(label) %>% slice_max(n, n = 5, with_ties = FALSE) %>%
-    summarise(top_municipalities = paste(sprintf("%s (%d)", municipality, n), collapse = ", "), .groups = "drop")
-  T22 <- dd %>% group_by(label = factor(label, levels = d_lv)) %>%
-    summarise(districts = n(), share_pct = fmt(100 * n() / nrow(dd), 1), areas = n_distinct(urban_area),
-              divergent_assigned = sum(divergent), from_folded_clubs = sum(folded),
-              rel_price_start = fmt(mean(r0), 3), rel_price_end = fmt(mean(r1), 3),
-              rel_price_change_log100 = fmt(mean(100 * log(r1 / r0)), 1),
-              price_start = fmt(mean(p0, na.rm = TRUE)), price_end = fmt(mean(p1, na.rm = TRUE)),
-              real_growth_mean_pct = fmt(mean(g, na.rm = TRUE), 1), real_growth_median_pct = fmt(median(g, na.rm = TRUE), 1),
-              real_growth_sd_pp = fmt(sd(g, na.rm = TRUE), 1), districts_with_real_loss_pct = fmt(100 * mean(g < 0, na.rm = TRUE), 1),
-              .groups = "drop") %>%
-    left_join(topm, by = "label")
-  s3_csv(T22, file.path(OUT, "T22_district_descriptives.csv"))
-  
-  # ---------- 2.5 Figures: transition paths ----------
-  # h = filtered series / cross-sectional mean of all units at each quarter.
-  ha <- fa %>% group_by(t) %>% mutate(h_rel = h / mean(h)) %>% ungroup() %>%
-    left_join(select(ma, unit, label, atypical), by = "unit") %>% filter(!atypical) %>%
-    mutate(date = as.Date(sprintf("%d-%02d-01", year, 3L * quarter - 2L)), label = factor(label, levels = a_lv))
-  p <- ggplot(ha, aes(date, h_rel, group = unit, colour = label)) + geom_hline(yintercept = 1, linetype = 2, colour = "grey60") +
-    geom_line(alpha = 0.3, linewidth = 0.3) + stat_summary(aes(group = label), fun = mean, geom = "line", linewidth = 1.2) +
-    facet_wrap(~ label, nrow = 1) + scale_colour_viridis_d(end = 0.85, guide = "none") +
-    labs(x = NULL, y = "h (filtered series / mean of all areas)", title = "Area clubs: transition paths",
-         subtitle = paste0(sub_t, ". Thick line: club mean.")) + th
-  s3_png(p, file.path(OUT, "F11_area_transition.png"), 3 + 2.5 * length(a_lv), 5)
-  
-  hd <- fd %>% group_by(t) %>% mutate(h_rel = h / mean(h)) %>% ungroup() %>%
-    left_join(select(dd, unit, label), by = "unit") %>%
-    mutate(date = as.Date(sprintf("%d-%02d-01", year, 3L * quarter - 2L)), label = factor(label, levels = d_lv))
-  p <- ggplot(hd, aes(date, h_rel)) + geom_hline(yintercept = 1, linetype = 2, colour = "grey60") +
-    stat_summary(aes(fill = label), fun.data = function(v) data.frame(y = mean(v), ymin = quantile(v, .25), ymax = quantile(v, .75)),
-                 geom = "ribbon", alpha = 0.25, colour = NA) +
-    stat_summary(aes(colour = label), fun = mean, geom = "line", linewidth = 1.1) +
-    facet_wrap(~ label, nrow = 1) + scale_colour_viridis_d(end = 0.85, guide = "none") + scale_fill_viridis_d(end = 0.85, guide = "none") +
-    labs(x = NULL, y = "h (filtered relative price / mean of all districts)", title = "District clubs: transition paths",
-         subtitle = paste0(sub_t, ". Club mean and interquartile range.")) + th
-  s3_png(p, file.path(OUT, "F21_district_transition.png"), 3 + 2.5 * length(d_lv), 5)
   
   bind_rows(
     ma %>% transmute(market = m, spec = sp, scale = "area", unit, club_raw, club_final, label,
@@ -288,10 +318,12 @@ describe_run <- function(m, sp) {
     dd %>% transmute(market = m, spec = sp, scale = "district", unit, club_raw, club_final, label,
                      divergent, folded, atypical = FALSE, start = r0, end = r1))
 }
-
+ps_final <- list()
 final <- bind_rows(lapply(seq_len(nrow(runs)), function(i) describe_run(runs$market[i], runs$spec[i]))) %>%
   mutate(raw_clubs_used = USE)
 
+# Table 3 of the Phillips & Sul procedure: final clubs, with their composition.
+s3_write_parquet(bind_rows(ps_final), file.path(S3_CLUBS, "ps_final.parquet"))
 
 # ==============================================================================
 # 3. ONE-ROW-PER-UNIT TABLES
@@ -348,8 +380,10 @@ if (nrow(cmp)) {
 
 # Summary of every run.
 summ <- final %>% group_by(market, spec, scale) %>%
-  summarise(units = n(), final_clubs = n_distinct(club_final[!is.na(club_final)]), divergent_assigned = sum(divergent & !atypical),
-            folded = sum(folded), atypical = sum(atypical), .groups = "drop")
+  summarise(units = n(), final_clubs = n_distinct(club_final[!is.na(club_final)]),
+            divergent = sum(divergent), from_small_clubs = sum(folded),
+            assigned_after_algorithm = sum((divergent | folded) & !is.na(club_final)),
+            left_out = sum(is.na(club_final)), .groups = "drop")
 s3_csv(summ, file.path(S3_OUTC, "summary_runs.csv"))
 print(as.data.frame(summ), row.names = FALSE)
 message("Done. Tables and figures in ", S3_OUTC)

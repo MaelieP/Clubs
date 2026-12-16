@@ -1,5 +1,5 @@
 # ==============================================================================
-# 02_find_clubs.R   (code/02_clubs/)
+# 22_do_clubs.R   (code/20_clubes/)
 # Runs the Phillips & Sul club algorithm at two scales (urban areas, census
 # districts within them), for each market (sale, rent) and each specification
 # (logs, levels). Saves what the algorithm finds, WITHOUT any relabelling:
@@ -42,6 +42,10 @@
 #   district_relative_q.parquet market, dist_key, urban_area, year, quarter, rel
 #   filtered_series.parquet     market, spec, scale, unit, year, quarter, h
 #                               (the series that entered the algorithm)
+#   ps_initial.parquet          table 1: log t on all units, each initial club,
+#                               the divergent units
+#   ps_merging.parquet          table 2: every merging test, in order, with its
+#                               decision (clubs, then divergent units)
 #
 # RUN TIME
 #   Area runs: seconds. District runs: minutes to hours each; they run in
@@ -260,6 +264,135 @@ for (m in names(prep)) for (sp in SPECS) for (scale in c("area", "district")) {
 membership <- bind_rows(memb)
 s3_write_parquet(membership, file.path(S3_CLUBS, "membership_raw.parquet"))
 
+# ==============================================================================
+# 4. PHILLIPS & SUL PROCEDURE, STEP BY STEP (tables 1 and 2 of the paper)
+# ==============================================================================
+# Table 1  ps_initial.parquet: log t test on all units, then each INITIAL club
+#          found by the algorithm (findClubs), then the divergent units.
+# Table 2  ps_merging.parquet: every test made by the merging step, in order,
+#          with its decision:
+#   stage "clubs"      vLT merging of adjacent clubs, exactly as mergeClubs()
+#                      does it: starting from club i, add club k if
+#                      t(group + k) > -1.65 AND t(group + k) > t(k + next club)
+#                      (for the last club, only t > -1.65); when a condition
+#                      fails, start again from club k;
+#   stage "divergent"  then each divergent unit is tested with each club; the
+#                      pair with the highest t above -1.65 is merged, and so on
+#                      (mergeDivergent = TRUE). Units left stay divergent.
+# The steps are recomputed here (the package does not report them) and the
+# result is CHECKED against the package's merged clubs.
+# Table 3 (final clubs, including the divergent units assigned afterwards) is
+# written by the describe script, which applies the assignment rules.
+step("4. Phillips & Sul procedure: initial clubs and merging path")
+logt_m <- function(M, trim) {
+  r <- tryCatch(estimateMod(computeH(M, quantity = "H"), time_trim = trim, HACmethod = SET$hac), error = function(e) NULL)
+  if (is.null(r)) return(c(b = NA_real_, se = NA_real_, t = NA_real_))
+  c(b = unname(r[["beta"]]), se = unname(r[["std.err"]]), t = unname(r[["tvalue"]]))
+}
+club_lab <- function(v) paste0("Club ", paste(sub("club", "", v), collapse = "+"))
+
+# vLT merging of adjacent clubs, replicating ConvergenceClubs::mergeClubs().
+trace_vlt <- function(raw, M, trim, threshold = -1.65) {
+  cn <- grep("^club[0-9]+$", names(raw), value = TRUE); ll <- length(cn)
+  ids <- lapply(cn, function(k) raw[[k]]$id)
+  steps <- list(); groups <- list()
+  if (ll < 2) return(list(steps = tibble(), groups = lapply(seq_len(ll), function(i) list(clubs = cn[i], id = ids[[i]]))))
+  i <- 1; append_last <- FALSE
+  while (i < ll) {
+    units <- ids[[i]]; cnm <- cn[i]
+    for (k in (i + 1):ll) {
+      s <- logt_m(M[c(units, ids[[k]]), , drop = FALSE], trim)
+      row <- tibble(tested = club_lab(c(cnm, cn[k])), units = length(units) + length(ids[[k]]),
+                    b = s[["b"]], se = s[["se"]], t = s[["t"]], next_pair = NA_character_, t_next = NA_real_)
+      if (s[["t"]] > threshold) {
+        if (k <= ll - 1) {
+          s2 <- logt_m(M[c(ids[[k]], ids[[k + 1]]), , drop = FALSE], trim)
+          row$next_pair <- club_lab(cn[c(k, k + 1)]); row$t_next <- s2[["t"]]
+          if (s[["t"]] > s2[["t"]]) {
+            row$decision <- "merged"; steps[[length(steps) + 1]] <- row
+            units <- c(units, ids[[k]]); cnm <- c(cnm, cn[k])
+          } else {
+            row$decision <- "not merged: the next pair has a higher t"; steps[[length(steps) + 1]] <- row; break
+          }
+        } else {
+          row$decision <- "merged"; steps[[length(steps) + 1]] <- row
+          units <- c(units, ids[[k]]); cnm <- c(cnm, cn[k])
+        }
+      } else {
+        row$decision <- "not merged: t < -1.65"; steps[[length(steps) + 1]] <- row
+        if (k == ll) append_last <- TRUE
+        break
+      }
+    }
+    i <- k
+    groups[[length(groups) + 1]] <- list(clubs = cnm, id = units)
+    if (append_last) groups[[length(groups) + 1]] <- list(clubs = cn[ll], id = ids[[ll]])
+  }
+  list(steps = bind_rows(steps), groups = groups)
+}
+
+# Divergent units, replicating ConvergenceClubs::mergeDivergent().
+trace_div <- function(groups, div, M, trim, units_names, estar = -1.65) {
+  steps <- list()
+  while (length(div)) {
+    tm <- matrix(NA_real_, length(groups), length(div))
+    for (g in seq_along(groups)) for (j in seq_along(div))
+      tm[g, j] <- logt_m(M[c(groups[[g]]$id, div[j]), , drop = FALSE], trim)[["t"]]
+    best <- max(tm, na.rm = TRUE)
+    if (best > estar) {
+      ij <- which(tm == best, arr.ind = TRUE)[1, ]
+      steps[[length(steps) + 1]] <- tibble(tested = units_names[div[ij[2]]], club = paste0("merged club ", ij[1]),
+                                           t = best, decision = "joined the club (highest t above -1.65)")
+      groups[[ij[1]]]$id <- c(groups[[ij[1]]]$id, div[ij[2]])
+      div <- div[-ij[2]]
+    } else {
+      for (j in seq_along(div)) steps[[length(steps) + 1]] <- tibble(
+        tested = units_names[div[j]], club = paste0("merged club ", which.max(tm[, j])), t = max(tm[, j], na.rm = TRUE),
+        decision = "stays divergent: no club with t above -1.65")
+      break
+    }
+  }
+  list(steps = bind_rows(steps), groups = groups)
+}
+
+ps_init <- list(); ps_merge <- list()
+for (m in names(prep)) for (sp in SPECS) for (scale in c("area", "district")) {
+  nm <- run_name(m, sp, scale)
+  if (!s3_exists(run_object(nm))) next
+  r <- s3_read_rds(run_object(nm)); W <- prep[[m]][[sp]][[scale]]
+  M <- as.matrix(W[, -1]); un <- as.character(W[[1]]); trim <- SET$trim[[scale]]
+  key <- tibble(market = m, spec = sp, scale = scale)
+  # Table 1: all units, initial clubs, divergent units
+  cn <- grep("^club[0-9]+$", names(r$raw), value = TRUE)
+  all <- logt_m(M, trim)
+  div <- r$raw$divergent$id
+  dv <- if (length(div) >= 2) logt_m(M[div, , drop = FALSE], trim) else c(b = NA_real_, se = NA_real_, t = NA_real_)
+  ps_init[[nm]] <- bind_cols(key, bind_rows(
+    tibble(group = "All units", units = nrow(M), b = all[["b"]], se = all[["se"]], t = all[["t"]]),
+    bind_rows(lapply(cn, function(k) tibble(group = club_lab(k), units = length(r$raw[[k]]$id),
+                                            b = unname(r$raw[[k]]$model["beta"]), se = unname(r$raw[[k]]$model["std.err"]),
+                                            t = unname(r$raw[[k]]$model["tvalue"])))),
+    tibble(group = "Divergent", units = length(div), b = dv[["b"]], se = dv[["se"]], t = dv[["t"]])))
+  # Table 2: merging path, then divergent units
+  tv <- trace_vlt(r$raw, M, trim)
+  td <- trace_div(tv$groups, div, M, trim, un)
+  ps_merge[[nm]] <- bind_rows(
+    if (nrow(tv$steps)) bind_cols(key, tibble(stage = "clubs", step = seq_len(nrow(tv$steps))), tv$steps),
+    if (nrow(td$steps)) bind_cols(key, tibble(stage = "divergent", step = seq_len(nrow(td$steps))), td$steps))
+  # Check: same final clubs as the package
+  pk <- lapply(grep("^club[0-9]+$", names(r$merged), value = TRUE), function(k) sort(un[r$merged[[k]]$id]))
+  mine <- lapply(td$groups, function(g) sort(un[g$id]))
+  same <- length(pk) == length(mine) && all(mapply(identical, pk, mine))
+  message(sprintf("%s: %d initial clubs, %d divergent -> %d final clubs; replication of the package: %s",
+                  nm, length(cn), length(div), length(mine), if (same) "IDENTICAL" else "DIFFERENT (check!)"))
+}
+s3_write_parquet(bind_rows(ps_init), file.path(S3_CLUBS, "ps_initial.parquet"))
+s3_write_parquet(bind_rows(ps_merge), file.path(S3_CLUBS, "ps_merging.parquet"))
+
+
+# ==============================================================================
+# 5. SUMMARY
+# ==============================================================================
 summary_runs <- membership %>% group_by(market, spec, scale) %>%
   summarise(units = n(), clubs_found = n_distinct(na.omit(club_found)), divergent_found = sum(is.na(club_found)),
             clubs_merged = n_distinct(na.omit(club_merged)), divergent_merged = sum(is.na(club_merged)), .groups = "drop")
@@ -267,4 +400,5 @@ print(as.data.frame(summary_runs), row.names = FALSE)
 log_source("clubs_membership_raw", file.path(S3_CLUBS, "membership_raw.parquet"),
            paste("ConvergenceClubs on processed/panel_prices.parquet;", paste(names(SET), sapply(SET, paste, collapse = "/"), sep = "=", collapse = "; ")),
            nrow(membership))
+
 message("Done. Next: 03_describe_clubs.R")
