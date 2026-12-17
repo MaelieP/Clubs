@@ -32,7 +32,8 @@ Render (from the project root, in a terminal):
 ```{r setup}
 source(here::here("code", "00_setup.R"))
 source(here::here("code", "utils", "maps.R"))
-suppressPackageStartupMessages({ library(ggplot2); library(knitr) })
+suppressPackageStartupMessages({ library(ggplot2); library(knitr); library(kableExtra) })
+
 `%||%` <- function(a, b) if (is.null(a)) b else a
  
 sp <- params$spec
@@ -45,6 +46,8 @@ tq    <- function(y, q) as.integer(y) * 4L + as.integer(q) - 1L
 qdate <- function(y, q) as.Date(sprintf("%d-%02d-01", as.integer(y), 3L * as.integer(q) - 2L))
 qlab  <- function(y, q) paste0(y, "Q", q)
 num   <- function(x, d = 1) formatC(x, digits = d, format = "f", big.mark = ",")
+# Weighted median: smallest value whose cumulative weight reaches half the total.
+wmedian <- function(x, w) { o <- order(x); x[o][which(cumsum(w[o]) >= sum(w) / 2)[1]] }
 num0  <- function(x, d) ifelse(is.na(x), "", num(x, d))
 pctl  <- function(x, d = 0) paste0(ifelse(round(x, d) > 0, "+", ""), num(x, d), "%")
 star  <- function(t) ifelse(is.na(t), "", paste0(num(t, 2), ifelse(t < -1.65, "*", "")))
@@ -64,6 +67,8 @@ areaq_all <- s3_read_parquet(file.path(S3_CLUBS, "area_prices_q.parquet")) %>% m
 relq_all  <- s3_read_parquet(file.path(S3_CLUBS, "district_relative_q.parquet")) %>% mutate(t = tq(year, quarter))
 ari_t     <- read_opt(file.path(OUTC, "comparison", "adjusted_rand_index.csv"))
 MARKETS   <- intersect(c("sale", "rent"), unique(final_all$market[final_all$spec == sp]))
+demog    <- s3_read_parquet(file.path(S3_INTER, "adrh_demog.parquet"))
+POP_YEAR <- cfg$maps$population_year %||% max(demog$year[!is.na(demog$population)], na.rm = TRUE)
  
 # Mean of the first / last EDGE quarters of each unit.
 edges <- function(d, unit, v) d %>% arrange(t) %>% group_by(.data[[unit]]) %>%
@@ -106,7 +111,69 @@ logt_kable <- function(x, caption) {
 **Specification: `r sp`.** Rendered on `r format(Sys.Date())` from the outputs of the club scripts. Sale and rent are shown in tabs.
  
 # Data and settings
- 
+
+```{r funnel}
+fun <- read_opt(file.path(S3_OUT, "panels", "sample_funnel.csv"))
+if (!is.null(fun)) {
+  pc <- function(x, tot) paste0(format(x, big.mark = " "), " (", num(100 * x / tot, 1), " %)")
+  fun %>%
+    transmute(Market = mk_lab[market],
+              `Districts (2011 edition)` = format(districts, big.mark = " "),
+              `With Idealista listings`            = pc(with_listings, districts),
+              `In an urban area`         = pc(in_urban_area, districts),
+              `Final sample`             = pc(final_sample, districts)) %>%
+    kable(align = "lrrrr",
+          caption = paste0("Districts at each stage (% of all districts). Each column is a subset of the previous one. ",
+                           "Final sample: districts that meet the model criteria and lie in an urban area with at least ",
+                           cfg$clubs$min_dist_per_area %||% 5, " such districts, i.e. the districts used to find the clubs."))
+}
+```
+
+::: {.small}
+*Note.* Urban areas follow the definition of the *Atlas Estadístico de las Áreas Urbanas* (Ministerio de Vivienda y Agenda Urbana, 2021 edition): only municipalities that belong to a large urban area are kept. Census districts: INE, 2011 edition.
+:::
+
+```{r sample-desc}
+# Weighted median: smallest value whose cumulative weight reaches half the total.
+wmedian <- function(x, w) { o <- order(x); x[o][which(cumsum(w[o]) >= sum(w) / 2)[1]] }
+
+samp  <- final_all %>% filter(spec == sp, scale == "district") %>% distinct(market, dist_key = unit)
+pop_d <- demog %>% filter(year == POP_YEAR) %>% group_by(dist_key) %>%
+  summarise(population = sum(population, na.rm = TRUE), .groups = "drop")
+pop_es <- sum(pop_d$population)
+
+desc <- bind_rows(lapply(MARKETS, function(m) {
+  s   <- samp %>% filter(market == m)
+  pan <- ctx[[m]]$pan %>% filter(dist_key %in% s$dist_key)
+  e   <- edges(pan, "dist_key", "price_real") %>%                      # mean of the first / last EDGE quarters
+    left_join(pan %>% group_by(dist_key) %>% summarise(w = mean(n_listings), .groups = "drop"), by = "dist_key")
+  pop <- pop_d %>% filter(dist_key %in% s$dist_key)
+  d   <- if (m == "sale") 0 else 1
+  p0 <- median(e$v0); p1 <- median(e$v1)
+  tibble(Market      = paste0(mk_lab[[m]], if (m == "sale") " (€/m²)" else " (€/m²/month)"),
+         Districts   = num(nrow(s), 0),
+         Population  = paste0(num(sum(pop$population) / 1e6, 1), " M (", num(100 * sum(pop$population) / pop_es, 1), " %)"),
+         `Urban areas` = n_distinct(pan$urban_area),
+         c0 = num(p0, d), c1 = num(p1, d),
+         g  = pctl(100 * (p1 / p0 - 1), 1),
+         gw = pctl(100 * (wmedian(e$v1, e$w) / wmedian(e$v0, e$w) - 1), 1),
+         y0 = min(pan$year), y1 = max(pan$year), no_pop = nrow(s) - nrow(pop))
+}))
+
+y0 <- min(desc$y0); y1 <- max(desc$y1)
+desc %>% select(Market, Districts, Population, `Urban areas`, c0, c1, g, gw) %>%  
+  kable(align = "lrrrrrrr", col.names = c("Market", "Districts", "Population", "Urban areas",
+                                          y0, y1, "Typical district", "Weighted by listings"),
+        caption = "Districts of the final sample") %>%
+  add_header_above(c(" " = 1, "Sample" = 3, "Median real price" = 2,
+                     setNames(2, paste0("Real change ", y0, "–", y1)))) %>%
+  kable_styling(full_width = FALSE)
+```
+
+::: {.small}
+*Note.* Population: ADRH (INE), `r POP_YEAR`, as a share of the population of Spain. Prices: real asking prices (euros of `r cfg$panels$base_quarter %||% "2022Q1"`), each district taken as the mean of its first and last `r EDGE` quarters. *Typical district*: change of the median across districts, each district counting once. *Weighted by listings*: same, each district weighted by its mean number of listings, closer to the change of the market as a whole.`r if (sum(desc$no_pop) > 0) paste0(" ", sum(desc$no_pop), " district(s) have no ADRH population (codes changed since 2011).")`
+:::
+
 ::: {.panel-tabset}
  
 ```{r data-tabs, results = "asis"}
@@ -411,19 +478,19 @@ for (a in areas_to_map) {
 # Robustness
  
 ```{r robustness}
-if (!is.null(ari_t)) ari_t %>%
-  kable(col.names = c("Comparison", "Scale", "Common units", "Adjusted Rand index"),
-        caption = "Agreement between runs (1 = same grouping, about 0 = no more than chance)")
+#if (!is.null(ari_t)) ari_t %>%
+ # kable(col.names = c("Comparison", "Scale", "Common units", "Adjusted Rand index"),
+  #      caption = "Agreement between runs (1 = same grouping, about 0 = no more than chance)")
 ```
  
 ::: {.panel-tabset}
  
 ```{r found-vs-merged, results = "asis"}
-for (m in MARKETS) {
-  cat("\n\n## ", mk_lab[[m]], "\n\n", sep = "")
-  out_kable(ctx[[m]]$memb %>% filter(scale == "district") %>% count(`Club found` = club_found, `Club after merging` = club_merged) %>%
-              kable(caption = paste0("Districts, ", m, ": clubs found by the algorithm vs clubs after merging (algorithm numbers)")))
-}
+#for (m in MARKETS) {
+ # cat("\n\n## ", mk_lab[[m]], "\n\n", sep = "")
+  #out_kable(ctx[[m]]$memb %>% filter(scale == "district") %>% count(`Club found` = club_found, `Club after merging` = club_merged) %>%
+   #           kable(caption = paste0("Districts, ", m, ": clubs found by the algorithm vs clubs after merging (algorithm numbers)")))
+#}
 ```
  
 :::

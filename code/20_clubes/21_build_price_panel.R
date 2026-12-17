@@ -42,6 +42,7 @@
 #                                               n_listings, interpolated
 #   output/panels/attrition_<market>.csv        districts kept at each step
 #   output/panels/coverage_<market>.csv         share of districts with a valid price, by quarter
+#   output/panels/sample_funnel.csv             districts left at each stage, one row per market
 #
 # NEEDS IN config.yml (defaults = Alex's values)
 #   panels:
@@ -76,6 +77,8 @@ SHARE   <- PN$start_share %||% 0.5
 BASE_Q  <- PN$base_quarter %||% "2022Q1"
 MAX_GAP   <- PN$max_gap %||% Inf            # longest gap filled (quarters); 0 = no interpolation
 MAX_SHARE <- PN$max_interp_share %||% 1     # largest share of a series that may be interpolated
+MIN_DIST  <- cfg$clubs$min_dist_per_area %||% 5   # smallest urban area kept by 22_do_clubs.R
+REF_YEAR  <- cfg$districts$reference_year %||% 2011
 
 # Linear interpolation of the gaps inside a series (sorted, one value per
 # quarter) that are at most max_gap long. Leading and trailing gaps, and longer
@@ -237,6 +240,37 @@ build_panel <- function(m) {
 
 panels <- bind_rows(lapply(MARKETS, build_panel))
 
+# ==============================================================================
+# 2b. SAMPLE FUNNEL
+# Districts left at each stage, one row per market. Each column is a subset of
+# the previous one:
+#   districts       all districts of the reference map (2011 edition)
+#   with_listings   ... with at least one quarter with a price in Idealista
+#   in_urban_area   ... in an urban municipality of the Atlas
+#   final_sample    ... in the panel (all criteria) AND in an urban area with at
+#                   least clubs: min_dist_per_area districts, i.e. the districts
+#                   used by the club algorithm (same rule as 22_do_clubs.R)
+# ==============================================================================
+step("2b. Sample funnel")
+ref_d <- s3_read_parquet(file.path(S3_INTER, paste0("districts_", REF_YEAR, ".parquet"))) %>%
+  distinct(dist_key)
+
+funnel_row <- function(m) {
+  listed <- idea %>%
+    filter(dist_key %in% ref_d$dist_key, !is.na(.data[[m]]), .data[[m]] > 0) %>%
+    distinct(dist_key, mun_key)
+  urban <- listed %>% filter(mun_key %in% atlas$mun_key)
+  p     <- panels %>% filter(market == m) %>% distinct(dist_key, urban_area)
+  big   <- p %>% count(urban_area) %>% filter(n >= MIN_DIST) %>% pull(urban_area)
+  tibble(market        = m,
+         districts     = nrow(ref_d),
+         with_listings = n_distinct(listed$dist_key),
+         in_urban_area = n_distinct(urban$dist_key),
+         final_sample  = sum(p$urban_area %in% big))
+}
+funnel <- bind_rows(lapply(MARKETS, funnel_row))
+s3_write_csv(funnel, file.path(S3_OUT, "panels", "sample_funnel.csv"))
+print(as.data.frame(funnel), row.names = FALSE)
 
 # ==============================================================================
 # 3. SAVE
